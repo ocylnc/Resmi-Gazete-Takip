@@ -26,10 +26,10 @@ filtering:
     - "SGK"
     - "sosyal güvenlik"
     - "sendika"
-    - "toplu iş"
-    - "yükseköğretim"
-    - "üniversite"
-    - "yönetmelik"
+    - "toplu iş sözleşmesi"
+    - "grev"
+    - "4857"
+    - "6356"
 
   # Hariç tutulacak anahtar kelimeler (önce uygulanır; eşleşen kayıt rapora alınmaz)
   exclude_keywords:
