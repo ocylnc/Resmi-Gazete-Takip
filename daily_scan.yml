@@ -1,0 +1,130 @@
+name: Günlük Resmî Gazete Taraması
+
+on:
+  schedule:
+    # Her gün Türkiye saatiyle 08:00 (UTC 05:00)
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: "İsteğe bağlı hedef tarih (YYYY-MM-DD). Boş bırakılırsa bugün taranır."
+        required: false
+        default: ""
+      send_email:
+        description: "SMTP Secrets tanımlıysa e-posta bildirimi gönder"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  daily-scan:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Europe/Istanbul
+
+    steps:
+      - name: Depoyu çek
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Bağımlılıkları yükle
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Resmî Gazete taramasını çalıştır
+        id: scan
+        run: |
+          TARGET_DATE="${{ github.event.inputs.target_date }}"
+          if [ -n "$TARGET_DATE" ]; then
+            SCAN_DATE="$TARGET_DATE"
+            python scraper.py --date "$TARGET_DATE"
+          else
+            SCAN_DATE="$(date +%Y-%m-%d)"
+            python scraper.py
+          fi
+          echo "scan_date=$SCAN_DATE" >> "$GITHUB_OUTPUT"
+          echo "report_path=reports/${SCAN_DATE}.md" >> "$GITHUB_OUTPUT"
+
+      - name: Raporu ve indirilen belgeleri artifact olarak yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: resmi-gazete-${{ steps.scan.outputs.scan_date }}
+          path: |
+            ${{ steps.scan.outputs.report_path }}
+            downloads/${{ steps.scan.outputs.scan_date }}/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Raporu repoya kaydet (commit & push)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reports/
+          if git diff --cached --quiet; then
+            echo "Commit edilecek yeni rapor değişikliği yok."
+          else
+            git commit -m "chore(report): Resmi Gazete tarama raporu (${{ steps.scan.outputs.scan_date }})"
+            git push
+          fi
+
+      - name: E-posta bildirimi gönder (SMTP Secrets tanımlıysa)
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.send_email == 'true' }}
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          REPORT_PATH: ${{ steps.scan.outputs.report_path }}
+          SCAN_DATE: ${{ steps.scan.outputs.scan_date }}
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import smtplib
+          from email.message import EmailMessage
+
+          username = os.environ.get("SMTP_USERNAME", "").strip()
+          password = os.environ.get("SMTP_PASSWORD", "").strip()
+          mail_to = os.environ.get("MAIL_TO", "").strip()
+          server_host = os.environ.get("SMTP_SERVER", "").strip() or "smtp.gmail.com"
+          server_port = int(os.environ.get("SMTP_PORT", "").strip() or "587")
+
+          if not (username and password and mail_to):
+              print("SMTP Secrets (SMTP_USERNAME, SMTP_PASSWORD, MAIL_TO) tanımlı değil; e-posta adımı atlandı.")
+              raise SystemExit(0)
+
+          report_file = pathlib.Path(os.environ["REPORT_PATH"])
+          report_body = report_file.read_text(encoding="utf-8")
+          scan_date = os.environ["SCAN_DATE"]
+
+          msg = EmailMessage()
+          msg["Subject"] = f"Resmî Gazete Tarama Raporu - {scan_date}"
+          msg["From"] = username
+          msg["To"] = mail_to
+          msg.set_content(report_body)
+          msg.add_attachment(
+              report_body.encode("utf-8"),
+              maintype="text",
+              subtype="markdown",
+              filename=report_file.name,
+          )
+
+          with smtplib.SMTP(server_host, server_port, timeout=30) as smtp:
+              smtp.ehlo()
+              smtp.starttls()
+              smtp.ehlo()
+              smtp.login(username, password)
+              smtp.send_message(msg)
+
+          print(f"E-posta başarıyla gönderildi -> {mail_to}")
+          PY

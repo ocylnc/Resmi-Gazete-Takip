@@ -1,0 +1,40 @@
+# Resmi Gazete Takip Sistemi Yapılandırması
+# Deterministik tarama ve anahtar kelime filtreleme kuralları
+
+source:
+  base_url: "https://www.resmigazete.gov.tr/"
+  timeout_seconds: 30
+  user_agent: "Mozilla/5.0 (compatible; ResmiGazeteTakip/1.0; +https://www.resmigazete.gov.tr/)"
+
+output:
+  timezone: "Europe/Istanbul"
+  reports_dir: "reports"
+  downloads_dir: "downloads"
+  download_matched_files: true
+  extract_text_files: true
+
+filtering:
+  # Eşleştirme yapılacak alanlar: "title" (başlık), "subsection" (alt bölüm), "section" (bölüm)
+  match_fields:
+    - "title"
+    - "subsection"
+
+  # Takip edilecek anahtar kelimeler (Türkçe büyük/küçük harf duyarsız)
+  include_keywords:
+    - "iş kanunu"
+    - "çalışma"
+    - "SGK"
+    - "sosyal güvenlik"
+    - "sendika"
+    - "toplu iş"
+    - "yükseköğretim"
+    - "üniversite"
+    - "yönetmelik"
+
+  # Hariç tutulacak anahtar kelimeler (önce uygulanır; eşleşen kayıt rapora alınmaz)
+  exclude_keywords:
+    - "döviz kurları"
+    - "devlet iç borçlanma"
+    - "artırma, eksiltme ve ihale"
+    - "yargı ilânları"
+    - "çeşitli ilânlar"
