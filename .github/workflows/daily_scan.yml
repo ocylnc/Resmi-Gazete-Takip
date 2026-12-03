@@ -2,7 +2,7 @@ name: Günlük Resmî Gazete Taraması
 
 on:
   schedule:
-    # Her gün Türkiye saatiyle 08:00 (UTC 05:00)
+    # Her gün Türkiye saatiyle 09:24 (UTC 05:00)
     - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
