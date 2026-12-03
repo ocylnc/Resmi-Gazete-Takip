@@ -22,14 +22,16 @@ filtering:
   # Takip edilecek anahtar kelimeler (Türkçe büyük/küçük harf duyarsız)
   include_keywords:
     - "iş kanunu"
-    - "çalışma"
-    - "SGK"
+    - "Sosyal Güvenlik Kurumu"
+    - "Kıdem tazminatı"
     - "sosyal güvenlik"
     - "sendika"
     - "toplu iş sözleşmesi"
     - "grev"
     - "4857"
     - "6356"
+    - "5510"
+  
 
   # Hariç tutulacak anahtar kelimeler (önce uygulanır; eşleşen kayıt rapora alınmaz)
   exclude_keywords:
