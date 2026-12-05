@@ -1,10 +1,10 @@
 # Resmi Gazete Takip Sistemi Yapılandırması
-# Deterministik tarama ve anahtar kelime filtreleme kuralları
+# Deterministik başlık + belge içi (HTML / PDF / Türkçe OCR) tarama kuralları
 
 source:
   base_url: "https://www.resmigazete.gov.tr/"
   timeout_seconds: 30
-  user_agent: "Mozilla/5.0 (compatible; ResmiGazeteTakip/1.0; +https://www.resmigazete.gov.tr/)"
+  user_agent: "Mozilla/5.0 (compatible; ResmiGazeteTakip/2.0; +https://www.resmigazete.gov.tr/)"
 
 output:
   timezone: "Europe/Istanbul"
@@ -14,29 +14,86 @@ output:
   extract_text_files: true
 
 filtering:
-  # Eşleştirme yapılacak alanlar: "title" (başlık), "subsection" (alt bölüm), "section" (bölüm)
+  # Fihrist aşamasında eşleştirme yapılacak alanlar: "title", "subsection", "section"
   match_fields:
     - "title"
     - "subsection"
 
-  # Takip edilecek anahtar kelimeler (Türkçe büyük/küçük harf duyarsız)
+  # Fihrist (başlık / alt bölüm) için takip edilecek anahtar kelimeler
   include_keywords:
     - "iş kanunu"
-    - "Sosyal Güvenlik Kurumu"
-    - "Kıdem tazminatı"
+    - "çalışma"
+    - "SGK"
     - "sosyal güvenlik"
     - "sendika"
-    - "toplu iş sözleşmesi"
-    - "grev"
-    - "4857"
-    - "6356"
-    - "5510"
-  
+    - "toplu iş"
+    - "işkolu"
+    - "iş sağlığı"
+    - "iş güvenliği"
+    - "asgari ücret"
+    - "kıdem"
+    - "işsizlik"
+    - "işkur"
+    - "9. hukuk dairesi"
+    - "10. hukuk dairesi"
+    - "yükseköğretim"
+    - "üniversite"
+    # - "yönetmelik"  # Çok geniş olduğu için varsayılan olarak kapalı; isterseniz açabilirsiniz
 
-  # Hariç tutulacak anahtar kelimeler (önce uygulanır; eşleşen kayıt rapora alınmaz)
+  # Hariç tutulacak fihrist başlıkları (yalnızca fihrist başlık/bölüm düzeyinde uygulanır)
   exclude_keywords:
     - "döviz kurları"
     - "devlet iç borçlanma"
     - "artırma, eksiltme ve ihale"
     - "yargı ilânları"
     - "çeşitli ilânlar"
+
+content_scan:
+  # Başlığında konu geçmeyen Yargıtay / Anayasa Mahkemesi / Danıştay kararları dahil
+  # belge içeriğini (HTML + PDF + taranmış PDF için Türkçe OCR) tara
+  enabled: true
+
+  # İçi taranacak bölümler (boş liste = hariç tutulmayan tüm bölümler)
+  sections:
+    - "YARGI BÖLÜMÜ"
+    - "YÜRÜTME VE İDARE BÖLÜMÜ"
+
+  # PDF'lerde içerik araması için en fazla kaç sayfa okunacak (0 = tüm sayfalar)
+  # AYM/Yargıtay kararlarında konu, mahkeme ve ilgili kanunlar ilk 1-5 sayfada yer alır
+  max_pdf_pages: 5
+
+  # Resmî Gazete yargı kararları taranmış görsel PDF olduğu için OCR etkinleştirilir
+  enable_ocr: true
+  ocr_lang: "tur"
+  ocr_dpi: 180
+  # Sayfa başına bu karakter sayısından az metin çıkarsa sayfa taranmış görsel kabul edilir
+  min_text_chars_per_page: 250
+
+  # Belge içi (PDF/HTML/OCR) aramada kullanılacak isabetli anahtar kelimeler
+  # (Boş bırakılırsa filtering.include_keywords kullanılır)
+  content_keywords:
+    - "iş kanunu"
+    - "4857 sayılı"
+    - "iş mahkemesi"
+    - "iş mahkemeleri"
+    - "iş hukuku"
+    - "fazla çalışma"
+    - "kıdem tazminatı"
+    - "ihbar tazminatı"
+    - "işe iade"
+    - "iş sözleşmesi"
+    - "iş kazası"
+    - "meslek hastalığı"
+    - "iş sağlığı ve güvenliği"
+    - "6331 sayılı"
+    - "SGK"
+    - "sosyal güvenlik"
+    - "5510 sayılı"
+    - "sendika"
+    - "toplu iş sözleşmesi"
+    - "6356 sayılı"
+    - "işkolu"
+    - "asgari ücret tespit"
+    - "yükseköğretim"
+    - "2547 sayılı"
+    - "üniversite"

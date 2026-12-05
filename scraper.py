@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Resmi Gazete Takip Sistemi - Deterministik Veri Toplama ve Filtreleme Betiği.
+Resmi Gazete Takip Sistemi - Deterministik Veri Toplama, PDF/OCR İçerik Tarama ve Filtreleme Betiği.
 
 Sıfır halüsinasyon kuralı:
 - Yalnızca resmigazete.gov.tr üzerinden gerçekte çekilen başlıkları, bağlantıları
-  ve belgeleri işler.
+  ve belgeleri (HTML, metin PDF ve taranmış görsel PDF'lerde OCR metni) işler.
 - Hiçbir yorum, tahmin veya özet üretmez; özetleme katmanı ayrı tutulur.
 - Eşleşme bulunmazsa çıktıda açıkça "Bugün ilgili düzenleme bulunamadı" yazar.
 """
@@ -14,9 +14,12 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import io
 import pathlib
 import re
+import shutil
 import sys
+import tempfile
 import urllib.parse
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -27,12 +30,32 @@ from bs4 import BeautifulSoup, Tag
 
 try:
     from pypdf import PdfReader
-except ImportError:  # pragma: no cover - optional fallback
+except ImportError:  # pragma: no cover
     PdfReader = None  # type: ignore[assignment]
+
+try:
+    import pypdfium2 as pdfium
+except ImportError:  # pragma: no cover
+    pdfium = None  # type: ignore[assignment]
+
+try:
+    import pytesseract
+except ImportError:  # pragma: no cover
+    pytesseract = None  # type: ignore[assignment]
+
+try:  # Optional macOS native Vision OCR fallback when tesseract binary is absent
+    import Quartz  # type: ignore[import-not-found]
+    import Vision  # type: ignore[import-not-found]
+    from Foundation import NSURL  # type: ignore[import-not-found]
+
+    HAS_MACOS_VISION = True
+except Exception:  # pragma: no cover
+    HAS_MACOS_VISION = False
 
 
 ALLOWED_DOMAINS = {"www.resmigazete.gov.tr", "resmigazete.gov.tr"}
 NO_MATCH_MESSAGE = "Bugün ilgili düzenleme bulunamadı"
+_OCR_WARNED = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,9 +65,39 @@ class GazetteItem:
     title: str
     url: str
     file_type: str  # "HTML", "PDF", "OTHER"
-    matched_keywords: tuple[str, ...] = ()
+    title_keywords: tuple[str, ...] = ()
+    content_keywords: tuple[str, ...] = ()
+    match_source: str = ""
+    matched_snippets: tuple[str, ...] = ()
     local_file: str | None = None
     local_text_file: str | None = None
+
+    @property
+    def matched_keywords(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for kw in (*self.title_keywords, *self.content_keywords):
+            if kw not in seen:
+                seen.append(kw)
+        return tuple(seen)
+
+
+@dataclasses.dataclass(frozen=True)
+class DocumentExtraction:
+    pages: tuple[tuple[int, str], ...]  # (1-based page_no, raw text)
+    used_ocr: bool
+    ocr_engine: str | None = None
+
+    @property
+    def full_text(self) -> str:
+        parts: list[str] = []
+        for page_no, text in self.pages:
+            if not text:
+                continue
+            if len(self.pages) > 1 or page_no > 0:
+                parts.append(f"--- Sayfa {page_no} ---\n{text}")
+            else:
+                parts.append(text)
+        return "\n\n".join(parts)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,6 +109,8 @@ class ScrapeResult:
     full_pdf_url: str | None
     total_items: int
     excluded_count: int
+    content_scanned_count: int
+    ocr_scanned_count: int
     matched_items: tuple[GazetteItem, ...]
 
 
@@ -63,14 +118,10 @@ def turkish_normalize(text: str) -> str:
     """Türkçe harf kurallarına (İ->i, I->ı) ve inceltme işaretlerine uygun normalizasyon."""
     if not text:
         return ""
-    # Unicode punctuation spaces & whitespace collapse
     normalized = re.sub(r"\s+", " ", text).strip()
-    # Turkish uppercase I / İ handling before .lower()
     normalized = normalized.replace("İ", "i").replace("I", "ı")
     normalized = normalized.lower()
-    # Strip combining dot above if decomposed Unicode was present
     normalized = normalized.replace("i\u0307", "i")
-    # Normalize circumflex vowels for deterministic keyword matching (e.g., ilân -> ilan, resmî -> resmi)
     normalized = (
         normalized.replace("â", "a")
         .replace("î", "i")
@@ -79,10 +130,22 @@ def turkish_normalize(text: str) -> str:
     return normalized
 
 
+def ocr_fold(text: str) -> str:
+    """OCR çıktılarındaki Türkçe nokta/çengel kayıplarını (ş->s, ı->i, ğ->g vb.) tolere eden normalizasyon."""
+    base = turkish_normalize(text)
+    return (
+        base.replace("ç", "c")
+        .replace("ğ", "g")
+        .replace("ı", "i")
+        .replace("ö", "o")
+        .replace("ş", "s")
+        .replace("ü", "u")
+    )
+
+
 def clean_display_text(text: str) -> str:
     """Ekranda ve raporda gösterilecek ham metni yalnızca boşluk/tire açısından temizler."""
     cleaned = re.sub(r"\s+", " ", text or "").strip()
-    # Başlangıçtaki fihrist liste tirelerini (–– veya –) temizle
     cleaned = re.sub(r"^[–—\-]+\s*", "", cleaned).strip()
     return cleaned
 
@@ -113,7 +176,6 @@ def detect_file_type(url: str) -> str:
 
 def decode_html_bytes(raw: bytes, content_type_header: str | None = None) -> str:
     """Resmi Gazete HTML belgelerindeki UTF-8 / Windows-1254 kodlamasını güvenilir biçimde çözer."""
-    # 1. HTTP Content-Type header charset
     if content_type_header:
         m = re.search(r"charset=([^\s;\"']+)", content_type_header, flags=re.IGNORECASE)
         if m:
@@ -122,7 +184,6 @@ def decode_html_bytes(raw: bytes, content_type_header: str | None = None) -> str
             except LookupError:
                 pass
 
-    # 2. HTML <meta ... charset=...>
     head_sample = raw[:4096].decode("ascii", errors="ignore")
     m = re.search(r"charset\s*=\s*['\"]?([a-zA-Z0-9_\-]+)", head_sample, flags=re.IGNORECASE)
     if m:
@@ -132,7 +193,6 @@ def decode_html_bytes(raw: bytes, content_type_header: str | None = None) -> str
         except LookupError:
             pass
 
-    # 3. Try UTF-8 strictly first, then Windows-1254 (Turkish Word HTML exports)
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -230,34 +290,6 @@ def build_searchable_text(item: GazetteItem, match_fields: list[str]) -> str:
     return turkish_normalize(" ".join(p for p in parts if p))
 
 
-def filter_items(
-    items: list[GazetteItem],
-    include_keywords: list[str],
-    exclude_keywords: list[str],
-    match_fields: list[str],
-) -> tuple[list[GazetteItem], int]:
-    """Deterministik anahtar kelime filtrelemesi uygular."""
-    norm_excludes = [(kw, turkish_normalize(kw)) for kw in exclude_keywords if kw and kw.strip()]
-    norm_includes = [(kw, turkish_normalize(kw)) for kw in include_keywords if kw and kw.strip()]
-
-    matched: list[GazetteItem] = []
-    excluded_count = 0
-
-    for item in items:
-        # Hariç tutma kontrolü başlık + alt bölüm + bölüm üzerinde uygulanır
-        full_norm = turkish_normalize(f"{item.section} {item.subsection} {item.title}")
-        if any(ex_norm in full_norm for _, ex_norm in norm_excludes):
-            excluded_count += 1
-            continue
-
-        target_norm = build_searchable_text(item, match_fields)
-        hits = tuple(orig_kw for orig_kw, inc_norm in norm_includes if inc_norm in target_norm)
-        if hits:
-            matched.append(dataclasses.replace(item, matched_keywords=hits))
-
-    return matched, excluded_count
-
-
 def safe_filename_from_url(url: str, index: int) -> str:
     parsed = urllib.parse.urlparse(url)
     name = pathlib.Path(parsed.path).name
@@ -277,22 +309,294 @@ def extract_text_from_html_bytes(raw: bytes, content_type: str | None) -> str:
     return "\n".join(non_empty)
 
 
-def extract_text_from_pdf_file(pdf_path: pathlib.Path) -> str | None:
-    if PdfReader is None:
-        return None
+def ocr_pil_image_with_macos_vision(pil_image: Any) -> str:
+    """macOS üzerinde Tesseract kurulu olmadığında yerleşik Apple Vision OCR kullanır."""
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+        pil_image.save(tmp.name, format="PNG")
+        img_url = NSURL.fileURLWithPath_(tmp.name)
+        request = Vision.VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        request.setUsesLanguageCorrection_(True)
+        try:
+            request.setRecognitionLanguages_(["tr-TR", "en-US"])
+        except Exception:
+            pass
+        handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(img_url, None)
+        ok, err = handler.performRequests_error_([request], None)
+        if not ok:
+            raise RuntimeError(f"macOS Vision OCR hatası: {err}")
+        lines: list[str] = []
+        for obs in request.results() or []:
+            candidates = obs.topCandidates_(1)
+            if candidates:
+                lines.append(str(candidates[0].string()))
+        return "\n".join(lines).strip()
+
+
+def ocr_pil_image(pil_image: Any, ocr_lang: str) -> tuple[str, str | None]:
+    """PIL görüntüsünden metin okur. Öncelik Tesseract (Linux/CI), yedek macOS Vision."""
+    global _OCR_WARNED
+
+    if pytesseract is not None and shutil.which("tesseract"):
+        try:
+            text = pytesseract.image_to_string(pil_image, lang=ocr_lang)
+            return text.strip(), f"tesseract:{ocr_lang}"
+        except pytesseract.TesseractError:
+            # 'tur' dil paketi yüklü değilse İngilizce/varsayılan modele düş
+            if ocr_lang != "eng":
+                try:
+                    text = pytesseract.image_to_string(pil_image, lang="eng")
+                    return text.strip(), "tesseract:eng"
+                except Exception as exc:
+                    print(f"[UYARI] Tesseract OCR başarısız: {exc}", file=sys.stderr)
+                    return "", None
+
+    if sys.platform == "darwin" and HAS_MACOS_VISION:
+        try:
+            return ocr_pil_image_with_macos_vision(pil_image), "macos-vision:tr-TR"
+        except Exception as exc:
+            print(f"[UYARI] macOS Vision OCR başarısız: {exc}", file=sys.stderr)
+            return "", None
+
+    if not _OCR_WARNED:
+        _OCR_WARNED = True
+        print(
+            "[UYARI] Taranmış PDF için OCR motoru bulunamadı (tesseract kurulu değil). "
+            "Yalnızca metin katmanı olan PDF'ler taranacak.",
+            file=sys.stderr,
+        )
+    return "", None
+
+
+def extract_document_content(
+    raw: bytes,
+    file_type: str,
+    content_type: str | None,
+    max_pdf_pages: int,
+    enable_ocr: bool,
+    ocr_lang: str,
+    ocr_dpi: int,
+    min_text_chars_per_page: int,
+) -> DocumentExtraction:
+    """HTML veya PDF belgeden ham metni çıkarır; taranmış PDF sayfalarında OCR uygular."""
+    if file_type == "HTML":
+        text = extract_text_from_html_bytes(raw, content_type)
+        return DocumentExtraction(pages=((1, text),) if text else (), used_ocr=False)
+
+    if file_type != "PDF" or PdfReader is None:
+        return DocumentExtraction(pages=(), used_ocr=False)
+
+    reader = PdfReader(io.BytesIO(raw))
+    total_pages = len(reader.pages)
+    limit = total_pages if max_pdf_pages <= 0 else min(total_pages, max_pdf_pages)
+
+    pdfium_doc = None
+    used_ocr = False
+    ocr_engine: str | None = None
+    pages: list[tuple[int, str]] = []
+
     try:
-        reader = PdfReader(str(pdf_path))
-        pages_text: list[str] = []
-        for idx, page in enumerate(reader.pages, start=1):
-            text = (page.extract_text() or "").strip()
-            if text:
-                pages_text.append(f"--- Sayfa {idx} ---\n{text}")
-        return "\n\n".join(pages_text) if pages_text else None
-    except Exception:
-        return None
+        for page_idx in range(limit):
+            raw_text = (reader.pages[page_idx].extract_text() or "").strip()
+            clean_len = len(re.sub(r"\s+", " ", raw_text))
+            page_text = raw_text
+
+            if enable_ocr and clean_len < min_text_chars_per_page and pdfium is not None:
+                if pdfium_doc is None:
+                    pdfium_doc = pdfium.PdfDocument(raw)
+                page_obj = pdfium_doc[page_idx]
+                scale = max(ocr_dpi, 72) / 72.0
+                bitmap = page_obj.render(scale=scale)
+                pil_img = bitmap.to_pil()
+                ocr_text, engine = ocr_pil_image(pil_img, ocr_lang=ocr_lang)
+                if ocr_text and len(ocr_text) > clean_len:
+                    page_text = ocr_text
+                    used_ocr = True
+                    ocr_engine = engine
+
+            if page_text:
+                pages.append((page_idx + 1, page_text))
+    finally:
+        if pdfium_doc is not None:
+            try:
+                pdfium_doc.close()
+            except Exception:
+                pass
+
+    return DocumentExtraction(
+        pages=tuple(pages),
+        used_ocr=used_ocr,
+        ocr_engine=ocr_engine,
+    )
 
 
-def download_matched_items(
+def find_keyword_hits_and_snippets(
+    extraction: DocumentExtraction,
+    norm_keywords: list[tuple[str, str, str]],
+    max_snippets: int = 2,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Belge sayfalarında anahtar kelimeleri arar ve doğrulanmış birebir kesitler döndürür."""
+    found_keywords: list[str] = []
+    snippets: list[str] = []
+
+    for page_no, raw_text in extraction.pages:
+        collapsed = re.sub(r"\s+", " ", raw_text).strip()
+        if not collapsed:
+            continue
+        norm_page = ocr_fold(collapsed) if extraction.used_ocr else turkish_normalize(collapsed)
+        if not norm_page:
+            continue
+
+        for orig_kw, norm_kw, folded_kw in norm_keywords:
+            needle = folded_kw if extraction.used_ocr else norm_kw
+            pos = norm_page.find(needle)
+            if pos == -1:
+                continue
+            if orig_kw not in found_keywords:
+                found_keywords.append(orig_kw)
+            if len(snippets) < max_snippets:
+                # Eşleşen kelimenin çevresinden birebir alıntı (sıfır halüsinasyon)
+                start = max(0, pos - 90)
+                end = min(len(collapsed), pos + len(needle) + 130)
+                excerpt = collapsed[start:end].strip()
+                prefix = "..." if start > 0 else ""
+                suffix = "..." if end < len(collapsed) else ""
+                snippet = f"Sayfa {page_no}: \"{prefix}{excerpt}{suffix}\""
+                if snippet not in snippets:
+                    snippets.append(snippet)
+
+    return tuple(found_keywords), tuple(snippets)
+
+
+def should_scan_section(section: str, allowed_sections: list[str]) -> bool:
+    if not allowed_sections:
+        return True
+    norm_section = turkish_normalize(section)
+    return any(turkish_normalize(s) == norm_section for s in allowed_sections if s and s.strip())
+
+
+def scan_and_filter_items(
+    session: requests.Session,
+    items: list[GazetteItem],
+    include_keywords: list[str],
+    exclude_keywords: list[str],
+    match_fields: list[str],
+    content_cfg: dict[str, Any],
+    timeout: int,
+    no_content_scan: bool,
+) -> tuple[list[GazetteItem], int, int, int, dict[str, tuple[bytes, str | None]], dict[str, DocumentExtraction]]:
+    """Fihrist + belge içi (HTML/PDF/OCR) deterministik tarama ve filtreleme."""
+    norm_excludes = [(kw, turkish_normalize(kw)) for kw in exclude_keywords if kw and kw.strip()]
+    norm_includes = [(kw, turkish_normalize(kw)) for kw in include_keywords if kw and kw.strip()]
+
+    content_enabled = bool(content_cfg.get("enabled", True)) and not no_content_scan
+    allowed_sections = list(content_cfg.get("sections", ["YARGI BÖLÜMÜ", "YÜRÜTME VE İDARE BÖLÜMÜ"]))
+    max_pdf_pages = int(content_cfg.get("max_pdf_pages", 5))
+    enable_ocr = bool(content_cfg.get("enable_ocr", True))
+    ocr_lang = str(content_cfg.get("ocr_lang", "tur"))
+    ocr_dpi = int(content_cfg.get("ocr_dpi", 180))
+    min_text_chars = int(content_cfg.get("min_text_chars_per_page", 250))
+
+    raw_content_kws = list(content_cfg.get("content_keywords") or [])
+    effective_content_kws = raw_content_kws if raw_content_kws else include_keywords
+    norm_content_kws = [
+        (kw, turkish_normalize(kw), ocr_fold(kw))
+        for kw in effective_content_kws
+        if kw and kw.strip()
+    ]
+
+    matched: list[GazetteItem] = []
+    excluded_count = 0
+    content_scanned_count = 0
+    ocr_scanned_count = 0
+    bytes_cache: dict[str, tuple[bytes, str | None]] = {}
+    extraction_cache: dict[str, DocumentExtraction] = {}
+
+    for item in items:
+        # 1. Hariç tutma kontrolü yalnızca fihrist başlık/bölüm düzeyinde uygulanır
+        full_header_norm = turkish_normalize(f"{item.section} {item.subsection} {item.title}")
+        if any(ex_norm in full_header_norm for _, ex_norm in norm_excludes):
+            excluded_count += 1
+            continue
+
+        # 2. Fihrist (başlık / alt bölüm) eşleştirmesi
+        target_norm = build_searchable_text(item, match_fields)
+        title_hits = tuple(
+            orig_kw for orig_kw, inc_norm in norm_includes if inc_norm in target_norm
+        )
+
+        # 3. Belge içi (HTML / PDF / OCR) tarama
+        content_hits: tuple[str, ...] = ()
+        snippets: tuple[str, ...] = ()
+        used_ocr = False
+
+        can_scan_body = (
+            content_enabled
+            and item.file_type in {"HTML", "PDF"}
+            and should_scan_section(item.section, allowed_sections)
+        )
+
+        if can_scan_body:
+            try:
+                resp = session.get(item.url, timeout=timeout)
+                resp.raise_for_status()
+                ctype = resp.headers.get("Content-Type")
+                bytes_cache[item.url] = (resp.content, ctype)
+
+                extraction = extract_document_content(
+                    raw=resp.content,
+                    file_type=item.file_type,
+                    content_type=ctype,
+                    max_pdf_pages=max_pdf_pages,
+                    enable_ocr=enable_ocr,
+                    ocr_lang=ocr_lang,
+                    ocr_dpi=ocr_dpi,
+                    min_text_chars_per_page=min_text_chars,
+                )
+                extraction_cache[item.url] = extraction
+                content_scanned_count += 1
+                if extraction.used_ocr:
+                    ocr_scanned_count += 1
+                    used_ocr = True
+
+                content_hits, snippets = find_keyword_hits_and_snippets(
+                    extraction, norm_content_kws
+                )
+            except Exception as exc:
+                print(f"[UYARI] Belge içeriği taranamadı ({item.url}): {exc}", file=sys.stderr)
+
+        if not title_hits and not content_hits:
+            continue
+
+        body_label = "Belge İçi (OCR)" if used_ocr else "Belge İçi (Metin)"
+        if title_hits and content_hits:
+            source_label = f"Başlık + {body_label}"
+        elif title_hits:
+            source_label = "Başlık"
+        else:
+            source_label = body_label
+
+        matched.append(
+            dataclasses.replace(
+                item,
+                title_keywords=title_hits,
+                content_keywords=content_hits,
+                match_source=source_label,
+                matched_snippets=snippets,
+            )
+        )
+
+    return (
+        matched,
+        excluded_count,
+        content_scanned_count,
+        ocr_scanned_count,
+        bytes_cache,
+        extraction_cache,
+    )
+
+
+def save_matched_items(
     session: requests.Session,
     items: list[GazetteItem],
     downloads_dir: pathlib.Path,
@@ -300,6 +604,9 @@ def download_matched_items(
     timeout: int,
     extract_text: bool,
     project_root: pathlib.Path,
+    bytes_cache: dict[str, tuple[bytes, str | None]],
+    extraction_cache: dict[str, DocumentExtraction],
+    content_cfg: dict[str, Any],
 ) -> list[GazetteItem]:
     if not items:
         return []
@@ -308,31 +615,49 @@ def download_matched_items(
     day_dir.mkdir(parents=True, exist_ok=True)
     updated: list[GazetteItem] = []
 
+    enable_ocr = bool(content_cfg.get("enable_ocr", True))
+    ocr_lang = str(content_cfg.get("ocr_lang", "tur"))
+    ocr_dpi = int(content_cfg.get("ocr_dpi", 180))
+    min_text_chars = int(content_cfg.get("min_text_chars_per_page", 250))
+
     for idx, item in enumerate(items, start=1):
         filename = safe_filename_from_url(item.url, idx)
         dest_path = day_dir / filename
         text_path: pathlib.Path | None = None
 
         try:
-            resp = session.get(item.url, timeout=timeout)
-            resp.raise_for_status()
-            dest_path.write_bytes(resp.content)
+            if item.url in bytes_cache:
+                raw_bytes, ctype = bytes_cache[item.url]
+            else:
+                resp = session.get(item.url, timeout=timeout)
+                resp.raise_for_status()
+                raw_bytes, ctype = resp.content, resp.headers.get("Content-Type")
+
+            dest_path.write_bytes(raw_bytes)
 
             if extract_text:
-                if item.file_type == "HTML":
-                    extracted = extract_text_from_html_bytes(
-                        resp.content, resp.headers.get("Content-Type")
+                extraction = extraction_cache.get(item.url)
+                if extraction is None:
+                    extraction = extract_document_content(
+                        raw=raw_bytes,
+                        file_type=item.file_type,
+                        content_type=ctype,
+                        max_pdf_pages=int(content_cfg.get("max_pdf_pages", 5)),
+                        enable_ocr=enable_ocr,
+                        ocr_lang=ocr_lang,
+                        ocr_dpi=ocr_dpi,
+                        min_text_chars_per_page=min_text_chars,
                     )
-                    if extracted:
-                        text_path = dest_path.with_suffix(".txt")
-                        text_path.write_text(extracted + "\n", encoding="utf-8")
-                elif item.file_type == "PDF":
-                    extracted = extract_text_from_pdf_file(dest_path)
-                    if extracted:
-                        text_path = dest_path.with_suffix(".txt")
-                        text_path.write_text(extracted + "\n", encoding="utf-8")
+                extracted_text = extraction.full_text.strip()
+                if extracted_text:
+                    text_path = dest_path.with_suffix(".txt")
+                    text_path.write_text(extracted_text + "\n", encoding="utf-8")
 
-            rel_file = str(dest_path.relative_to(project_root)) if dest_path.is_relative_to(project_root) else str(dest_path)
+            rel_file = (
+                str(dest_path.relative_to(project_root))
+                if dest_path.is_relative_to(project_root)
+                else str(dest_path)
+            )
             rel_txt = (
                 str(text_path.relative_to(project_root))
                 if text_path and text_path.is_relative_to(project_root)
@@ -342,8 +667,7 @@ def download_matched_items(
                 dataclasses.replace(item, local_file=rel_file, local_text_file=rel_txt)
             )
         except Exception as exc:
-            # İndirme başarısız olursa uydurma içerik yazma; yalnızca uyarıyı stderr'e bas
-            print(f"[UYARI] Dosya indirilemedi ({item.url}): {exc}", file=sys.stderr)
+            print(f"[UYARI] Dosya kaydedilemedi ({item.url}): {exc}", file=sys.stderr)
             updated.append(item)
 
     return updated
@@ -363,6 +687,7 @@ def render_markdown_report(result: ScrapeResult) -> str:
         [
             f"- **Taranan Toplam Başlık:** {result.total_items}",
             f"- **Hariç Tutulan Başlık:** {result.excluded_count}",
+            f"- **İçeriği Taranan Belge:** {result.content_scanned_count} (OCR uygulanan PDF: {result.ocr_scanned_count})",
             f"- **Eşleşen Kayıt Sayısı:** {len(result.matched_items)}",
             "",
             "---",
@@ -385,10 +710,21 @@ def render_markdown_report(result: ScrapeResult) -> str:
         if item.subsection:
             lines.append(f"- **Alt Bölüm:** {item.subsection}")
         lines.append(f"- **Belge Türü:** {item.file_type}")
+        if item.match_source:
+            lines.append(f"- **Eşleşme Kaynağı:** {item.match_source}")
         lines.append(f"- **Doğrulanmış Resmî Gazete Linki:** {item.url}")
-        lines.append(
-            f"- **Eşleşen Anahtar Kelimeler:** {', '.join(item.matched_keywords)}"
-        )
+        if item.title_keywords:
+            lines.append(
+                f"- **Başlıkta Eşleşen Kelimeler:** {', '.join(item.title_keywords)}"
+            )
+        if item.content_keywords:
+            lines.append(
+                f"- **Belge İçinde Eşleşen Kelimeler:** {', '.join(item.content_keywords)}"
+            )
+        if item.matched_snippets:
+            lines.append("- **Belge İçi Doğrulanmış Kesitler:**")
+            for snippet in item.matched_snippets:
+                lines.append(f"  - {snippet}")
         if item.local_file:
             lines.append(f"- **İndirilen Dosya:** `{item.local_file}`")
         if item.local_text_file:
@@ -400,7 +736,7 @@ def render_markdown_report(result: ScrapeResult) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Resmî Gazete günlük deterministik tarayıcı ve anahtar kelime filtresi."
+        description="Resmî Gazete günlük deterministik başlık + PDF/OCR tarayıcısı."
     )
     parser.add_argument(
         "--config",
@@ -417,7 +753,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-download",
         action="store_true",
-        help="Eşleşen HTML/PDF dosyalarını yerel diske indirmeyi devre dışı bırakır.",
+        help="Eşleşen HTML/PDF dosyalarını yerel diske kaydetmeyi devre dışı bırakır.",
+    )
+    parser.add_argument(
+        "--no-content-scan",
+        action="store_true",
+        help="Belge içi (HTML/PDF/OCR) taramayı devre dışı bırakır; yalnızca başlıkları tarar.",
     )
     parser.add_argument(
         "--output",
@@ -436,11 +777,12 @@ def main() -> int:
     source_cfg = config.get("source", {})
     output_cfg = config.get("output", {})
     filter_cfg = config.get("filtering", {})
+    content_cfg = config.get("content_scan", {})
 
     base_url: str = source_cfg.get("base_url", "https://www.resmigazete.gov.tr/")
     timeout: int = int(source_cfg.get("timeout_seconds", 30))
     user_agent: str = source_cfg.get(
-        "user_agent", "Mozilla/5.0 (compatible; ResmiGazeteTakip/1.0)"
+        "user_agent", "Mozilla/5.0 (compatible; ResmiGazeteTakip/2.0)"
     )
 
     tz_name: str = output_cfg.get("timezone", "Europe/Istanbul")
@@ -448,7 +790,6 @@ def main() -> int:
     now = dt.datetime.now(tz)
 
     if args.date:
-        # Tarih biçimini deterministik olarak doğrula
         try:
             dt.date.fromisoformat(args.date)
         except ValueError as exc:
@@ -474,15 +815,26 @@ def main() -> int:
     html = fetch_page(session, target_url, timeout=timeout)
     gazette_header, full_pdf_url, all_items = parse_gazette_page(html, target_url)
 
-    matched_items, excluded_count = filter_items(
-        all_items,
+    (
+        matched_items,
+        excluded_count,
+        content_scanned_count,
+        ocr_scanned_count,
+        bytes_cache,
+        extraction_cache,
+    ) = scan_and_filter_items(
+        session=session,
+        items=all_items,
         include_keywords=include_keywords,
         exclude_keywords=exclude_keywords,
         match_fields=match_fields,
+        content_cfg=content_cfg,
+        timeout=timeout,
+        no_content_scan=args.no_content_scan,
     )
 
     if should_download and matched_items:
-        matched_items = download_matched_items(
+        matched_items = save_matched_items(
             session=session,
             items=matched_items,
             downloads_dir=downloads_dir,
@@ -490,6 +842,9 @@ def main() -> int:
             timeout=timeout,
             extract_text=extract_text,
             project_root=project_root,
+            bytes_cache=bytes_cache,
+            extraction_cache=extraction_cache,
+            content_cfg=content_cfg,
         )
 
     result = ScrapeResult(
@@ -500,6 +855,8 @@ def main() -> int:
         full_pdf_url=full_pdf_url,
         total_items=len(all_items),
         excluded_count=excluded_count,
+        content_scanned_count=content_scanned_count,
+        ocr_scanned_count=ocr_scanned_count,
         matched_items=tuple(matched_items),
     )
 
