@@ -37,7 +37,6 @@ filtering:
     - "9. hukuk dairesi"
     - "10. hukuk dairesi"
     - "yükseköğretim"
-    - "üniversite"
     # - "yönetmelik"  # Çok geniş olduğu için varsayılan olarak kapalı; isterseniz açabilirsiniz
 
   # Hariç tutulacak fihrist başlıkları (yalnızca fihrist başlık/bölüm düzeyinde uygulanır)
