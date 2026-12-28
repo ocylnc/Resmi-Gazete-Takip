@@ -20,6 +20,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import urllib.parse
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -199,9 +200,56 @@ def decode_html_bytes(raw: bytes, content_type_header: str | None = None) -> str
         return raw.decode("windows-1254", errors="replace")
 
 
-def fetch_page(session: requests.Session, url: str, timeout: int) -> str:
-    response = session.get(url, timeout=timeout)
-    response.raise_for_status()
+def http_get_with_retry(
+    session: requests.Session,
+    url: str,
+    timeout: int,
+    max_retries: int = 4,
+    backoff_seconds: float = 5.0,
+) -> requests.Response:
+    """Geçici zaman aşımı / bağlantı hatalarında üstel bekleme ile tekrar dener."""
+    last_exc: Exception | None = None
+    retryable_statuses = {429, 500, 502, 503, 504}
+    req_timeout = (min(15, timeout), max(timeout, 60))
+
+    for attempt in range(1, max(1, max_retries) + 1):
+        try:
+            response = session.get(url, timeout=req_timeout)
+            if response.status_code in retryable_statuses and attempt < max_retries:
+                wait = backoff_seconds * (2 ** (attempt - 1))
+                print(
+                    f"[UYARI] HTTP {response.status_code} ({url}) — "
+                    f"{wait:.0f}s sonra tekrar denenecek ({attempt}/{max_retries})",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+                continue
+            response.raise_for_status()
+            return response
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_exc = exc
+            if attempt >= max_retries:
+                raise
+            wait = backoff_seconds * (2 ** (attempt - 1))
+            print(
+                f"[UYARI] Bağlantı/zaman aşımı ({url}): {exc} — "
+                f"{wait:.0f}s sonra tekrar denenecek ({attempt}/{max_retries})",
+                file=sys.stderr,
+            )
+            time.sleep(wait)
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"İstek başarısız oldu: {url}")
+
+
+def fetch_page(
+    session: requests.Session,
+    url: str,
+    timeout: int,
+    max_retries: int = 4,
+) -> str:
+    response = http_get_with_retry(session, url, timeout=timeout, max_retries=max_retries)
     return decode_html_bytes(response.content, response.headers.get("Content-Type"))
 
 
@@ -484,6 +532,7 @@ def scan_and_filter_items(
     content_cfg: dict[str, Any],
     timeout: int,
     no_content_scan: bool,
+    max_retries: int = 4,
 ) -> tuple[list[GazetteItem], int, int, int, dict[str, tuple[bytes, str | None]], dict[str, DocumentExtraction]]:
     """Fihrist + belge içi (HTML/PDF/OCR) deterministik tarama ve filtreleme."""
     norm_excludes = [(kw, turkish_normalize(kw)) for kw in exclude_keywords if kw and kw.strip()]
@@ -538,8 +587,9 @@ def scan_and_filter_items(
 
         if can_scan_body:
             try:
-                resp = session.get(item.url, timeout=timeout)
-                resp.raise_for_status()
+                resp = http_get_with_retry(
+                    session, item.url, timeout=timeout, max_retries=max_retries
+                )
                 ctype = resp.headers.get("Content-Type")
                 bytes_cache[item.url] = (resp.content, ctype)
 
@@ -607,6 +657,7 @@ def save_matched_items(
     bytes_cache: dict[str, tuple[bytes, str | None]],
     extraction_cache: dict[str, DocumentExtraction],
     content_cfg: dict[str, Any],
+    max_retries: int = 4,
 ) -> list[GazetteItem]:
     if not items:
         return []
@@ -629,8 +680,9 @@ def save_matched_items(
             if item.url in bytes_cache:
                 raw_bytes, ctype = bytes_cache[item.url]
             else:
-                resp = session.get(item.url, timeout=timeout)
-                resp.raise_for_status()
+                resp = http_get_with_retry(
+                    session, item.url, timeout=timeout, max_retries=max_retries
+                )
                 raw_bytes, ctype = resp.content, resp.headers.get("Content-Type")
 
             dest_path.write_bytes(raw_bytes)
@@ -780,7 +832,8 @@ def main() -> int:
     content_cfg = config.get("content_scan", {})
 
     base_url: str = source_cfg.get("base_url", "https://www.resmigazete.gov.tr/")
-    timeout: int = int(source_cfg.get("timeout_seconds", 30))
+    timeout: int = int(source_cfg.get("timeout_seconds", 60))
+    max_retries: int = int(source_cfg.get("max_retries", 4))
     user_agent: str = source_cfg.get(
         "user_agent", "Mozilla/5.0 (compatible; ResmiGazeteTakip/2.0)"
     )
@@ -812,7 +865,7 @@ def main() -> int:
     session = requests.Session()
     session.headers.update({"User-Agent": user_agent})
 
-    html = fetch_page(session, target_url, timeout=timeout)
+    html = fetch_page(session, target_url, timeout=timeout, max_retries=max_retries)
     gazette_header, full_pdf_url, all_items = parse_gazette_page(html, target_url)
 
     (
@@ -831,6 +884,7 @@ def main() -> int:
         content_cfg=content_cfg,
         timeout=timeout,
         no_content_scan=args.no_content_scan,
+        max_retries=max_retries,
     )
 
     if should_download and matched_items:
@@ -845,6 +899,7 @@ def main() -> int:
             bytes_cache=bytes_cache,
             extraction_cache=extraction_cache,
             content_cfg=content_cfg,
+            max_retries=max_retries,
         )
 
     result = ScrapeResult(
